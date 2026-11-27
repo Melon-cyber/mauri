@@ -1,6 +1,20 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 package app.melo.music.ui
 
+import app.melo.music.data.PlaylistHit
+import androidx.compose.material.icons.rounded.Album
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Button
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.Spacer
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -186,7 +200,8 @@ import kotlinx.coroutines.withContext
     val settings by model.settings.collectAsStateWithLifecycle()
     Column {
         Text("Найди своё звучание", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp))
-        OutlinedTextField(screen.query, model::query, Modifier.fillMaxWidth().padding(horizontal = 22.dp), placeholder = { Text("Песня, исполнитель или альбом", fontSize = 13.sp) }, leadingIcon = { Icon(Icons.Rounded.Search, null) }, trailingIcon = { if (screen.query.isNotEmpty()) IconButton(onClick = { model.query("") }) { Icon(Icons.Rounded.Close, "Очистить запрос") } }, singleLine = true, shape = RoundedCornerShape(20.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { keyboard?.hide(); model.search() }))
+        screen.remote?.let { RemotePlaylistSheet(it, playback, library, model, add) }
+        OutlinedTextField(screen.query, model::query, Modifier.fillMaxWidth().padding(horizontal = 22.dp), placeholder = { Text("Песня, исполнитель, альбом или плейлист", fontSize = 13.sp) }, leadingIcon = { Icon(Icons.Rounded.Search, null) }, trailingIcon = { if (screen.query.isNotEmpty()) IconButton(onClick = { model.query("") }) { Icon(Icons.Rounded.Close, "Очистить запрос") } }, singleLine = true, shape = RoundedCornerShape(20.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { keyboard?.hide(); model.search() }))
         if (screen.query.isNotBlank()) TextButton(onClick = { keyboard?.hide(); model.search() }, modifier = Modifier.align(Alignment.End).padding(end = 22.dp)) { Text("Найти") }
         LazyColumn(contentPadding = PaddingValues(vertical = 14.dp)) {
             if (screen.searchedQuery.isBlank()) {
@@ -196,10 +211,71 @@ import kotlinx.coroutines.withContext
                 } else item { EmptyState(Icons.Rounded.GraphicEq, "Что включим?", "Найди любимую песню или открой для себя что-то новое.") }
             }
             screen.searchError?.let { error -> item { EmptyState(Icons.Rounded.CloudOff, "Поиск недоступен", error, "Повторить") { model.search() } } }
+            // The listener's own playlists match as they type; albums and playlists from YouTube Music come with the search.
+            val term = screen.query.trim()
+            val mine = if (term.isBlank()) emptyList() else library.playlists.filter { p -> p.title.contains(term, true) }
+            if (mine.isNotEmpty()) {
+                item { SectionTitle("Твои плейлисты") }
+                items(mine, key = { "mine-" + it.id }) { PlaylistRow(it) { model.openPlaylist(it.id) } }
+            }
+            if (screen.playlists.isNotEmpty() && screen.searchedQuery.isNotBlank()) {
+                item { SectionTitle("Альбомы и плейлисты") }
+                item {
+                    androidx.compose.foundation.lazy.LazyRow(contentPadding = PaddingValues(horizontal = 22.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        items(screen.playlists, key = { it.url }) { hit -> RemoteCard(hit, screen.remoteLoading == hit.url) { model.openRemote(hit) } }
+                    }
+                }
+            }
+            if (screen.results.isNotEmpty() && (mine.isNotEmpty() || screen.playlists.isNotEmpty())) item { SectionTitle("Песни") }
             itemsIndexed(screen.results, key = { _, t -> t.id }) { i, track -> SongRow(track, playback.track?.id == track.id, library, model, { model.play(screen.results, i, context = "Поиск · ${screen.searchedQuery}") }, add) }
             if (screen.searching) item { Box(Modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
             else if (screen.hasMore) item { TextButton(onClick = model::loadMore, modifier = Modifier.fillMaxWidth()) { Text("Показать ещё") } }
             else if (screen.searchedQuery.isNotBlank() && screen.results.isEmpty() && screen.searchError == null) item { EmptyState(Icons.Rounded.SearchOff, "Ничего не нашлось", "Попробуй другое название или имя исполнителя.") }
+        }
+    }
+}
+
+/** An album or playlist from YouTube Music in the search results. */
+@Composable private fun RemoteCard(hit: PlaylistHit, loading: Boolean, open: () -> Unit) {
+    Column(Modifier.width(140.dp).clip(RoundedCornerShape(16.dp)).clickable(enabled = !loading, onClick = open).padding(4.dp)) {
+        Box(contentAlignment = Alignment.Center) {
+            Artwork(hit.artwork, Modifier.size(132.dp), if (hit.album) Icons.Rounded.Album else Icons.AutoMirrored.Rounded.QueueMusic)
+            if (loading) CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 3.dp)
+        }
+        Text(hit.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp))
+        Text(listOfNotNull(if (hit.album) "Альбом" else "Плейлист", hit.owner.takeIf { it.isNotBlank() }, hit.count.takeIf { it > 0 }?.let { trackCountLabel(it.toInt()) }).joinToString(" · "),
+            color = Muted, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
+    }
+}
+
+/** An opened online playlist: listen right away or keep it in the collection. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun RemotePlaylistSheet(playlist: Playlist, playback: PlaybackState, library: Library, model: MeloViewModel, add: (Track) -> Unit) {
+    val saved = library.playlists.any { it.id == playlist.id }
+    ModalBottomSheet(onDismissRequest = model::closeRemote, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
+            item {
+                Row(Modifier.padding(horizontal = 22.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Artwork(playlist.artwork, Modifier.size(84.dp))
+                    Column(Modifier.weight(1f).padding(start = 16.dp)) {
+                        Text(playlist.title, style = MaterialTheme.typography.titleLarge, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        Text(trackCountLabel(playlist.tracks.size), color = Muted, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
+                    }
+                }
+            }
+            item {
+                Row(Modifier.padding(horizontal = 22.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = { model.play(playlist.tracks, 0, context = playlist.title); model.closeRemote() }, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Rounded.PlayArrow, null); Spacer(Modifier.width(6.dp)); Text("Слушать")
+                    }
+                    OutlinedButton(onClick = model::saveRemote, modifier = Modifier.weight(1f)) {
+                        Icon(if (saved) Icons.Rounded.Refresh else Icons.Rounded.Add, null); Spacer(Modifier.width(6.dp)); Text(if (saved) "Обновить" else "В коллекцию")
+                    }
+                }
+            }
+            itemsIndexed(playlist.tracks, key = { i, t -> "remote-$i-${t.id}" }) { i, track ->
+                SongRow(track, playback.track?.id == track.id, library, model, { model.play(playlist.tracks, i, context = playlist.title) }, add)
+            }
         }
     }
 }
@@ -301,7 +377,7 @@ import kotlinx.coroutines.withContext
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp)) {
         Text("Музыка\nпереезжает с тобой", style = MaterialTheme.typography.headlineLarge)
         Text("Из Spotify — в Mauri", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(top = 28.dp, bottom = 10.dp))
-        Text("Вставь ссылку на публичный плейлист Spotify, Яндекс Музыки или Apple Music. Mauri перенесёт список песен и найдёт записи на YouTube при воспроизведении.", color = Muted, style = MaterialTheme.typography.bodyMedium)
+        Text("Вставь ссылку на публичный плейлист Spotify, Яндекс Музыки, Apple Music или YouTube Music. Mauri перенесёт список песен и найдёт записи на YouTube при воспроизведении.", color = Muted, style = MaterialTheme.typography.bodyMedium)
         OutlinedTextField(screen.importUrl, model::importUrl, Modifier.fillMaxWidth().padding(top = 22.dp), label = { Text("Ссылка на плейлист") }, singleLine = true, enabled = !screen.importing, shape = RoundedCornerShape(18.dp))
         screen.importError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp, modifier = Modifier.padding(top = 12.dp)) }
         if (screen.importing && screen.importProgress.isNotBlank()) Text(screen.importProgress, color = Muted, modifier = Modifier.padding(top = 12.dp))
@@ -309,7 +385,7 @@ import kotlinx.coroutines.withContext
         Text("Пароль не нужен. Mauri загружает все части списка и проверяет их количество. Если часть недоступна, ты увидишь предупреждение перед сохранением. Закрытые плейлисты недоступны.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 14.dp, bottom = 20.dp))
         ActionRow(Icons.Rounded.TableChart, "Импортировать CSV", "Список песен из Exportify и похожих сервисов", click = csv)
         ActionRow(Icons.Rounded.AudioFile, "Добавить с телефона", "Твои аудиофайлы, доступные без интернета", click = local)
-        Text("В Spotify также можно выбрать «Поделиться» → Mauri.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 20.dp))
+        Text("В Spotify и YouTube Music также можно выбрать «Поделиться» → Mauri. Ссылку на плейлист YouTube Music можно вставить и прямо в поиск.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 20.dp))
     }
 }
 

@@ -1,5 +1,6 @@
 package app.melo.music
 
+import app.melo.music.data.PlaylistHit
 import android.app.Application
 import android.content.ComponentName
 import android.media.MediaMetadataRetriever
@@ -51,6 +52,12 @@ data class ScreenState(
     val fullPlayer: Boolean = false,
     val message: String? = null,
     val radioLoading: Boolean = false,
+    /** Albums and playlists from YouTube Music for the current search. */
+    val playlists: List<PlaylistHit> = emptyList(),
+    /** An online playlist opened from search, before it is saved. */
+    val remote: Playlist? = null,
+    /** Address of the online playlist being loaded right now. */
+    val remoteLoading: String? = null,
 )
 data class QueueEntry(val index: Int, val uid: String, val track: Track)
 data class PlaybackState(
@@ -212,11 +219,21 @@ class MeloViewModel(application: Application) : AndroidViewModel(application) {
     fun search(query: String = screen.value.query, more: Boolean = false) {
         val clean = query.trim()
         if (clean.isBlank()) return
+        // A pasted link to a YouTube Music playlist opens that playlist instead of searching for the link's text.
+        if (!more) youtubePlaylistLink(clean)?.let { openRemote(it); return }
         if (more && (!screen.value.hasMore || screen.value.searching)) return
         searchJob?.cancel()
         app.settings.rememberSearch(clean)
         val page = if (more) nextPage else null
-        mutableScreen.update { it.copy(tab = Tab.SEARCH, query = clean, searchedQuery = clean, searching = true, searchError = null, results = if (more) it.results else emptyList(), selectedPlaylist = null) }
+        mutableScreen.update { it.copy(tab = Tab.SEARCH, query = clean, searchedQuery = clean, searching = true, searchError = null, results = if (more) it.results else emptyList(), selectedPlaylist = null,
+            playlists = if (more) it.playlists else emptyList()) }
+        if (!more) {
+            playlistJob?.cancel()
+            playlistJob = viewModelScope.launch {
+                val hits = withContext(Dispatchers.IO) { runCatching { app.music.searchPlaylists(clean) }.getOrDefault(emptyList()) }
+                mutableScreen.update { if (it.searchedQuery == clean) it.copy(playlists = hits) else it }
+            }
+        }
         searchJob = viewModelScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) { app.music.search(clean, page, if (more) nextFilter else MusicRepository.SONGS) }
@@ -230,6 +247,31 @@ class MeloViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
     fun loadMore() = search(loadedQuery, true)
+    private var playlistJob: Job? = null
+
+    /** Opens an album or playlist found in search: its songs load first, saving is a separate choice. */
+    fun openRemote(hit: PlaylistHit) {
+        if (screen.value.remoteLoading != null) return
+        mutableScreen.update { it.copy(remoteLoading = hit.url) }
+        viewModelScope.launch {
+            val list = withContext(Dispatchers.IO) { runCatching { app.music.playlist(hit) }.getOrNull() }
+            mutableScreen.update { it.copy(remoteLoading = null, remote = list?.takeIf { p -> p.tracks.isNotEmpty() }) }
+            if (list == null || list.tracks.isEmpty()) message(if (hit.title.isBlank()) "Не удалось открыть плейлист по ссылке. Он может быть закрытым, или нет интернета."
+                else "Не удалось открыть «${hit.title}». Проверь интернет и попробуй ещё раз.")
+        }
+    }
+    fun closeRemote() = mutableScreen.update { it.copy(remote = null) }
+    /** Keeps the opened online playlist in the collection (saving it again refreshes the songs). */
+    fun saveRemote() {
+        val playlist = screen.value.remote ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                val previous = app.library.library.value.playlists.firstOrNull { it.id == playlist.id }
+                app.library.putPlaylist(playlist.copy(pinned = previous?.pinned ?: false, createdAt = previous?.createdAt ?: playlist.createdAt))
+            }
+            mutableScreen.update { it.copy(remote = null, tab = Tab.LIBRARY, selectedPlaylist = playlist.id, message = "В коллекции: ${trackCountLabel(playlist.tracks.size)}") }
+        }
+    }
     /** Voice request: songs from the own collection first, otherwise the first YouTube Music results. */
     fun playFromSearch(query: String) {
         val clean = query.trim()
@@ -246,6 +288,15 @@ class MeloViewModel(application: Application) : AndroidViewModel(application) {
     fun importSpotify() {
         if (screen.value.importing) return
         val url = screen.value.importUrl
+        youtubePlaylistLink(url)?.let { hit ->
+            importTask {
+                val list = app.music.playlist(hit)
+                if (list.tracks.isEmpty()) error("Плейлист пуст или закрыт")
+                val previous = app.library.library.value.playlists.firstOrNull { it.id == list.id }
+                list.copy(pinned = previous?.pinned ?: false, createdAt = previous?.createdAt ?: list.createdAt)
+            }
+            return
+        }
         mutableScreen.update { it.copy(importing = true, importError = null, pendingImport = null, importProgress = "Получаем плейлист…") }
         viewModelScope.launch {
             try {

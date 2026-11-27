@@ -14,8 +14,8 @@ android {
         applicationId = "app.melo.music"
         minSdk = 26
         targetSdk = 36
-        versionCode = 18
-        versionName = "0.7.3"
+        versionCode = 20
+        versionName = "0.7.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     // One signing key for debug and release, so every new build installs over the existing app with its data.

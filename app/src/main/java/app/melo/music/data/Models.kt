@@ -25,6 +25,9 @@ data class Playlist(
     val pinned: Boolean = false,
 )
 
+/** A playlist or album found on YouTube Music: shown in search, opened and saved on request. */
+data class PlaylistHit(val url: String, val title: String, val owner: String, val artwork: String, val count: Long, val album: Boolean)
+
 data class Library(
     val likes: List<Track> = emptyList(),
     val playlists: List<Playlist> = emptyList(),

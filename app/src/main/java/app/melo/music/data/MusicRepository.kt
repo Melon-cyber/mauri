@@ -8,6 +8,8 @@ import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.search.SearchInfo
+import org.schabi.newpipe.extractor.playlist.PlaylistInfo
+import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
@@ -50,6 +52,42 @@ class MusicRepository(private val storeDir: File? = null) {
         val merged = (songs.tracks + extra).distinctBy { it.id }
         return if (org.schabi.newpipe.extractor.Page.isValid(songs.nextPage)) SearchPage(merged, songs.nextPage, SONGS)
         else SearchPage(merged, videos.nextPage, MUSIC_VIDEOS)
+    }
+
+    /** Albums and playlists from YouTube Music for a search; a failure in one kind does not hide the other. */
+    fun searchPlaylists(query: String): List<PlaylistHit> {
+        val clean = query.trim()
+        if (clean.isBlank()) return emptyList()
+        fun find(filter: String, album: Boolean): List<PlaylistHit> = runCatching {
+            synchronized(extractorLock) {
+                val handler = ServiceList.YouTube.searchQHFactory.fromQuery(clean, listOf(filter), "")
+                SearchInfo.getInfo(ServiceList.YouTube, handler).relatedItems.filterIsInstance<PlaylistInfoItem>().map { item ->
+                    PlaylistHit(item.url, item.name, item.uploaderName.orEmpty().removeSuffix(" - Topic"), item.thumbnails.maxByOrNull { it.width }?.url.orEmpty(), item.streamCount, album)
+                }
+            }
+        }.getOrDefault(emptyList())
+        return (find(ALBUMS, true).take(8) + find(PLAYLISTS, false).take(10)).distinctBy { it.url }
+    }
+
+    /** Every song of a YouTube Music playlist or album (up to [MAX_PLAYLIST]), as a playlist that can be played or saved. */
+    fun playlist(hit: PlaylistHit): Playlist = synchronized(extractorLock) {
+        val info = withRetry { PlaylistInfo.getInfo(ServiceList.YouTube, hit.url) }
+        val tracks = info.relatedItems.filterIsInstance<StreamInfoItem>().map(::fromItem).toMutableList()
+        var page = info.nextPage
+        while (org.schabi.newpipe.extractor.Page.isValid(page) && tracks.size < MAX_PLAYLIST) {
+            val more = withRetry { PlaylistInfo.getMoreItems(ServiceList.YouTube, hit.url, page) }
+            tracks += more.items.filterIsInstance<StreamInfoItem>().map(::fromItem)
+            page = more.nextPage
+        }
+        val list = hit.url.substringAfter("list=", hit.url).substringBefore('&')
+        val owner = hit.owner.ifBlank { info.uploaderName.orEmpty().removeSuffix(" - Topic") }
+        Playlist(
+            id = "ytm:$list",
+            title = if (hit.album && owner.isNotBlank() && !hit.title.contains(owner, true)) "${hit.title} · $owner" else hit.title.ifBlank { info.name },
+            tracks = tracks.distinctBy { it.id }.take(MAX_PLAYLIST),
+            artwork = hit.artwork.ifBlank { info.thumbnails.maxByOrNull { it.width }?.url.orEmpty() },
+            sourceUrl = hit.url,
+        )
     }
 
     private fun searchSource(query: String, page: org.schabi.newpipe.extractor.Page?, filter: String): SearchPage = synchronized(extractorLock) {
@@ -226,6 +264,21 @@ class MusicRepository(private val storeDir: File? = null) {
         const val SONGS = YoutubeSearchQueryHandlerFactory.MUSIC_SONGS
         const val MUSIC_VIDEOS = YoutubeSearchQueryHandlerFactory.MUSIC_VIDEOS
         const val VIDEOS = YoutubeSearchQueryHandlerFactory.VIDEOS
+        const val ALBUMS = YoutubeSearchQueryHandlerFactory.MUSIC_ALBUMS
+        const val PLAYLISTS = YoutubeSearchQueryHandlerFactory.MUSIC_PLAYLISTS
+        const val MAX_PLAYLIST = 500
         private const val MAX_STORED = 20_000
     }
+}
+
+/**
+ * A YouTube or YouTube Music link to a playlist or album (anything with "list=" in it),
+ * as something [MusicRepository.playlist] can open; null for any other text.
+ */
+fun youtubePlaylistLink(text: String): PlaylistHit? {
+    val url = Regex("https?://[^\\s<>\"]+").find(text)?.value ?: return null
+    val host = runCatching { java.net.URI(url).host.orEmpty().lowercase() }.getOrDefault("")
+    if (host != "youtu.be" && host != "youtube.com" && !host.endsWith(".youtube.com")) return null
+    val list = Regex("[?&]list=([A-Za-z0-9_-]+)").find(url)?.groupValues?.get(1) ?: return null
+    return PlaylistHit("https://www.youtube.com/playlist?list=$list", "", "", "", 0, false)
 }
